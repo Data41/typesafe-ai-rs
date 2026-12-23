@@ -1,5 +1,6 @@
 //! Building a set of typed questions, and the keys that read their answers.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -221,8 +222,9 @@ impl Question {
 /// # Errors
 ///
 /// The builders cannot fail, because they have to return a key. Problems
-/// (a duplicate name, an empty option list) are recorded and reported by
-/// [`validate`](Self::validate), and by `send()` before anything is sent.
+/// (a duplicate name, an empty option list, a repeated option) are recorded and
+/// reported by [`validate`](Self::validate), and by `send()` before anything
+/// is sent.
 pub struct QuestionSet {
     set_id: NonZeroU64,
     names: Vec<String>,
@@ -342,6 +344,14 @@ impl QuestionSet {
 
         if criteria.is_empty() {
             self.record(QuestionSetError::EmptyChoiceCriteria { name: name.clone() });
+        }
+
+        let mut seen = HashSet::with_capacity(criteria.len());
+        if let Some((label, _)) = criteria.iter().find(|(label, _)| !seen.insert(label)) {
+            self.record(QuestionSetError::DuplicateChoiceLabel {
+                name: name.clone(),
+                label: label.clone(),
+            });
         }
 
         self.push(
@@ -602,6 +612,19 @@ mod tests {
             q.validate(),
             Err(QuestionSetError::EmptyChoiceCriteria {
                 name: "department".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn duplicate_choice_options_are_rejected() {
+        let mut q = QuestionSet::new();
+        q.choice_labels("department", "?", ["billing", "sales", "billing"]);
+        assert_eq!(
+            q.validate(),
+            Err(QuestionSetError::DuplicateChoiceLabel {
+                name: "department".to_owned(),
+                label: "billing".to_owned(),
             })
         );
     }

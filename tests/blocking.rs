@@ -4,7 +4,9 @@
 
 mod support;
 
-use support::{Canned, MockServer, QUICKSTART_RESPONSE};
+use std::time::Duration;
+
+use support::{Canned, Fault, MockServer, QUICKSTART_RESPONSE};
 use typesafe::blocking::Client;
 use typesafe::{Error, ProtocolError, QuestionSet, RetryPolicy};
 
@@ -100,6 +102,30 @@ fn a_rate_limited_request_is_retried_and_then_succeeds() {
 
     assert_eq!(answers[key].noul, 0.7);
     assert_eq!(server.hits(), 2, "expected exactly one retry");
+}
+
+#[test]
+fn dropped_connections_are_retried_and_then_succeed() {
+    for fault in [Fault::HangUp, Fault::TruncateBody] {
+        let ok = Canned::ok(
+            r#"{"model":"m","answers":{"q":{"type":"noul","noul":0.7}},"usage":{}}"#,
+        );
+        let server = MockServer::start(vec![ok.clone().fault(fault), ok]);
+        let mut q = QuestionSet::new();
+        let key = q.noul("q", "?");
+
+        let client = Client::builder()
+            .api_key("sk-test")
+            .base_url(&server.url)
+            .retry(RetryPolicy::default().with_backoff_initial(Duration::from_millis(5)))
+            .build()
+            .unwrap();
+
+        let answers = client.system_one(&q).send().unwrap();
+
+        assert_eq!(answers[key].noul, 0.7, "{fault:?}");
+        assert_eq!(server.hits(), 2, "{fault:?}: expected exactly one retry");
+    }
 }
 
 #[test]

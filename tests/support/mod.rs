@@ -13,12 +13,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+/// A way for the server to misbehave after reading a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Close the connection without answering.
+    HangUp,
+    /// Keep the connection open for 300ms without answering.
+    Stall,
+    /// Promise a whole body, send half of it, and close the connection.
+    TruncateBody,
+}
+
 /// One response the server will hand out.
 #[derive(Debug, Clone)]
 pub struct Canned {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    pub fault: Option<Fault>,
 }
 
 impl Canned {
@@ -27,11 +39,17 @@ impl Canned {
             status,
             headers: vec![("content-type".to_owned(), "application/json".to_owned())],
             body: body.to_owned(),
+            fault: None,
         }
     }
 
     pub fn ok(body: &str) -> Self {
         Canned::json(200, body)
+    }
+
+    pub fn fault(mut self, fault: Fault) -> Self {
+        self.fault = Some(fault);
+        self
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
@@ -188,6 +206,22 @@ fn handle_connection(
             .expect("start() guarantees a non-empty list")
     });
 
+    let recorded = Recorded {
+        method,
+        path,
+        headers,
+        body,
+    };
+
+    match canned.fault {
+        Some(Fault::HangUp) => return Some(recorded),
+        Some(Fault::Stall) => {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Some(recorded);
+        }
+        _ => {}
+    }
+
     let mut response = format!(
         "HTTP/1.1 {} {}\r\n",
         canned.status,
@@ -198,18 +232,17 @@ fn handle_connection(
     }
     response.push_str(&format!("content-length: {}\r\n", canned.body.len()));
     response.push_str("connection: close\r\n\r\n");
-    response.push_str(&canned.body);
+    if canned.fault == Some(Fault::TruncateBody) {
+        response.push_str(&canned.body[..canned.body.len() / 2]);
+    } else {
+        response.push_str(&canned.body);
+    }
 
     stream.write_all(response.as_bytes()).ok()?;
     stream.flush().ok()?;
     let _ = stream.shutdown(Shutdown::Write);
 
-    Some(Recorded {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Some(recorded)
 }
 
 fn reason_phrase(status: u16) -> &'static str {
