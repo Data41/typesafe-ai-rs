@@ -146,10 +146,7 @@ pub(crate) fn system_one_body(
         model,
         questions,
     })
-    .map_err(|source| Error::Decode {
-        source,
-        request_id: None,
-    })
+    .map_err(Error::Encode)
 }
 
 /// Join the base URL and an endpoint path.
@@ -283,6 +280,15 @@ pub(crate) fn transport_error(error: reqwest::Error, attempts: u32) -> Error {
     }
 }
 
+/// Whether the connection failed before a whole response arrived.
+///
+/// Broader than `reqwest::Error::is_connect`, which only covers *opening* a
+/// connection. A server or proxy that hangs up on an open one shows up as a
+/// request error, or, once the body has started, as a body or decode error.
+pub(crate) fn is_connection_failure(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_request() || error.is_body() || error.is_decode()
+}
+
 /// Tracks how many retries a single call has spent.
 ///
 /// Shared by both clients so the two loops cannot drift apart in when they
@@ -318,10 +324,13 @@ impl<'a> Retries<'a> {
             return None;
         }
 
-        let retryable = (error.is_timeout() && self.policy.retry_timeouts)
-            // An interrupted response body is a connection failure too, which
-            // is how the official SDKs classify it.
-            || ((error.is_connect() || error.is_body()) && self.policy.retry_connection_errors);
+        // Timeouts first: reqwest also files them under the request or body
+        // kinds, and they answer to their own switch.
+        let retryable = if error.is_timeout() {
+            self.policy.retry_timeouts
+        } else {
+            is_connection_failure(error) && self.policy.retry_connection_errors
+        };
 
         if !retryable {
             return None;

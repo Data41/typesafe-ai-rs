@@ -5,7 +5,7 @@ mod support;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use support::{Canned, MockServer, QUICKSTART_RESPONSE};
+use support::{Canned, Fault, MockServer, QUICKSTART_RESPONSE};
 use typesafe::{Client, Error, KeyError, ProtocolError, QuestionSet, RetryPolicy};
 
 fn client(server: &MockServer) -> Client {
@@ -328,6 +328,97 @@ async fn non_retryable_statuses_are_not_retried() {
 
     client.system_one(&q).send().await.unwrap_err();
     assert_eq!(server.hits(), 1);
+}
+
+#[tokio::test]
+async fn dropped_connections_are_retried_and_then_succeed() {
+    for fault in [Fault::HangUp, Fault::TruncateBody] {
+        let ok = Canned::ok(
+            r#"{"model":"m","answers":{"q":{"type":"noul","noul":0.7}},"usage":{}}"#,
+        );
+        let server = MockServer::start(vec![ok.clone().fault(fault), ok]);
+        let mut q = QuestionSet::new();
+        let key = q.noul("q", "?");
+
+        let client = Client::builder()
+            .api_key("sk-test")
+            .base_url(&server.url)
+            .retry(RetryPolicy::default().with_backoff_initial(Duration::from_millis(5)))
+            .build()
+            .unwrap();
+
+        let answers = client.system_one(&q).send().await.unwrap();
+
+        assert_eq!(answers[key].noul, 0.7, "{fault:?}");
+        assert_eq!(server.hits(), 2, "{fault:?}: expected exactly one retry");
+    }
+}
+
+#[tokio::test]
+async fn dropped_connections_are_transient_and_respect_the_policy() {
+    for fault in [Fault::HangUp, Fault::TruncateBody] {
+        let server = MockServer::start(vec![Canned::ok(QUICKSTART_RESPONSE).fault(fault)]);
+
+        let mut policy = RetryPolicy::default();
+        policy.retry_connection_errors = false;
+        let error = client(&server).models().retry(policy).send().await.unwrap_err();
+
+        assert!(matches!(error, Error::Transport(_)), "{fault:?}: {error:?}");
+        assert!(error.is_transient(), "{fault:?}: {error:?}");
+        assert_eq!(server.hits(), 1, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn timeouts_answer_to_their_own_switch() {
+    for retry_timeouts in [false, true] {
+        let server = MockServer::start(vec![Canned::ok("{}").fault(Fault::Stall)]);
+
+        let mut policy = RetryPolicy::default()
+            .with_max_retries(1)
+            .with_backoff_initial(Duration::from_millis(5));
+        policy.retry_timeouts = retry_timeouts;
+        let error = client(&server)
+            .models()
+            .timeout(Duration::from_millis(100))
+            .retry(policy)
+            .send()
+            .await
+            .unwrap_err();
+
+        let expected = if retry_timeouts { 2 } else { 1 };
+        assert!(
+            matches!(error, Error::Timeout { attempts, .. } if attempts == expected),
+            "{error:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unserializable_state_is_an_encode_error_and_sends_nothing() {
+    let server = MockServer::start(vec![Canned::ok(QUICKSTART_RESPONSE)]);
+    let mut q = QuestionSet::new();
+    q.noul("q", "?");
+    // JSON object keys cannot be arrays.
+    let state = std::collections::HashMap::from([(vec![1, 2], "x")]);
+
+    let error = client(&server).system_one(&q).state(&state).send().await.unwrap_err();
+
+    assert!(matches!(error, Error::Encode(_)), "{error:?}");
+    assert_eq!(server.hits(), 0);
+}
+
+#[tokio::test]
+async fn an_absurd_retry_after_is_ignored_rather_than_a_panic() {
+    let server = MockServer::start(vec![
+        Canned::json(429, "{}").header("retry-after", "100000000000000000000"),
+    ]);
+
+    let error = client(&server).models().send().await.unwrap_err();
+
+    let api = error.as_api().expect("an API error");
+    assert!(api.is_rate_limit());
+    assert_eq!(api.retry_after(), None);
 }
 
 // --- Protocol validation -------------------------------------------------

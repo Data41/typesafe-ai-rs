@@ -28,8 +28,9 @@ impl Entry {
     /// Build an entry from any `Serialize` type.
     ///
     /// This is the escape hatch for your own structs. It is fallible because
-    /// serialization can fail (a map with non-string keys, a `NaN`, a custom
-    /// `Serialize` that errors).
+    /// serialization can fail (a map whose keys are not strings or numbers, a
+    /// custom `Serialize` that errors). A `NaN` or infinite float does not
+    /// fail; it becomes null.
     pub fn json<T>(value: &T) -> Result<Self, serde_json::Error>
     where
         T: serde::Serialize + ?Sized,

@@ -55,7 +55,8 @@ pub struct RetryPolicy {
     pub respect_retry_after: bool,
     /// Ceiling on a server-requested delay. Longer ones fall back to backoff.
     pub max_retry_after: Duration,
-    /// Whether to retry connection failures.
+    /// Whether to retry connection failures, including a connection dropped
+    /// before the whole response arrived.
     pub retry_connection_errors: bool,
     /// Whether to retry per-attempt timeouts.
     pub retry_timeouts: bool,
@@ -194,10 +195,9 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 
     // `Retry-After` is either delay-seconds or an HTTP-date.
     if let Ok(seconds) = value.parse::<f64>() {
-        if seconds.is_finite() && seconds >= 0.0 {
-            return Some(Duration::from_secs_f64(seconds));
-        }
-        return None;
+        // Rejects negative, non-finite and too-large values, where
+        // `from_secs_f64` would panic.
+        return Duration::try_from_secs_f64(seconds).ok();
     }
 
     let deadline = httpdate::parse_http_date(value).ok()?;
@@ -326,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::single_range_in_vec_init)] // One range is what is meant.
     fn setters_chain() {
         let policy = RetryPolicy::default()
             .with_max_retries(5)
@@ -343,6 +344,8 @@ mod tests {
     fn garbage_retry_after_values_are_ignored() {
         assert_eq!(retry_after(&headers(&[("retry-after", "soon")])), None);
         assert_eq!(retry_after(&headers(&[("retry-after", "-5")])), None);
+        assert_eq!(retry_after(&headers(&[("retry-after", "1e30")])), None);
+        assert_eq!(retry_after(&headers(&[("retry-after", "inf")])), None);
         assert_eq!(retry_after(&HeaderMap::new()), None);
     }
 }

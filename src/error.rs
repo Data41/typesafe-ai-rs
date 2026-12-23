@@ -42,7 +42,8 @@ pub enum Error {
         source: reqwest::Error,
     },
 
-    /// Any other transport-layer failure.
+    /// Any other transport-layer failure, such as the connection being dropped
+    /// before the whole response arrived. Reported after retries are exhausted.
     #[error("HTTP transport error")]
     Transport(#[source] reqwest::Error),
 
@@ -52,6 +53,10 @@ pub enum Error {
     /// the crate would otherwise pay for it.
     #[error(transparent)]
     Api(Box<ApiError>),
+
+    /// The `state` could not be serialized to JSON, so nothing was sent.
+    #[error("could not serialize the request")]
+    Encode(#[source] serde_json::Error),
 
     /// The response body was not the JSON we expected.
     #[error("could not decode the API response{}", OptionalRequestId(.request_id))]
@@ -101,6 +106,7 @@ impl Error {
     pub fn is_transient(&self) -> bool {
         match self {
             Error::Timeout { .. } | Error::Connect { .. } => true,
+            Error::Transport(err) => crate::http::is_connection_failure(err),
             Error::Api(err) => err.is_rate_limit() || err.is_overloaded() || err.is_server_error(),
             _ => false,
         }
@@ -246,6 +252,16 @@ pub enum QuestionSetError {
     EmptyChoiceCriteria {
         /// The offending question's name.
         name: String,
+    },
+
+    /// A Choice question lists the same option twice. Options are sent as a
+    /// JSON object keyed by label, so one of the two would be lost.
+    #[error("choice question {name:?} has duplicate option {label:?}")]
+    DuplicateChoiceLabel {
+        /// The offending question's name.
+        name: String,
+        /// The repeated option label.
+        label: String,
     },
 
     /// A Score question has fewer than the two levels the API requires.

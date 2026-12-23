@@ -276,10 +276,7 @@ impl<'a> SystemOneRequest<'a> {
 
         questions.validate()?;
 
-        let state = state.map_err(|source| Error::Decode {
-            source,
-            request_id: None,
-        })?;
+        let state = state.map_err(Error::Encode)?;
 
         let model = model.unwrap_or_else(|| client.inner.default_model.clone());
         let body = http::system_one_body(questions, &state, &model)?;
@@ -341,7 +338,7 @@ impl<'a> ModelsRequest<'a> {
 }
 
 /// Builder for the blocking [`Client`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ClientBuilder {
     api_key: Option<String>,
     base_url: Option<String>,
@@ -351,6 +348,17 @@ pub struct ClientBuilder {
     default_headers: HeaderMap,
     http: Option<reqwest::blocking::Client>,
     error: Option<ConfigError>,
+}
+
+impl std::fmt::Debug for ClientBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("blocking::ClientBuilder")
+            .field("base_url", &self.base_url)
+            .field("default_model", &self.default_model)
+            .field("timeout", &self.timeout)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClientBuilder {
